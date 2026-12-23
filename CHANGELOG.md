@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Renew once when an ageing token causes the vehicle consent list to return HTTP 404 with code 404.
+- Expose filtered diagnostics for the latest request failure and token renewal.
+
 ## 0.2.0
 
 - Add `vehicle_data(vin, endpoint, date_range=None)` for all ten common vehicle endpoints. The client now owns VIN encoding, query construction and the single two-day fallback for refused longer trip queries.

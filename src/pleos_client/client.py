@@ -13,6 +13,9 @@ import aiohttp
 
 API = "https://api.pleos.ai"
 TOKEN_ERRORS = {"401", "4011", "40003", "40004"}
+CONSENT_PATH = "/v1/vehicles/consent"
+# Allow a minute of clock skew around the observed one-hour expiry.
+CONSENT_RENEWAL_AGE = 59 * 60
 TRIP_ENDPOINTS = frozenset({"powertrains/data", "speed", "driving/data", "status/data"})
 VEHICLE_ENDPOINTS = TRIP_ENDPOINTS | {
     "batteries",
@@ -63,6 +66,9 @@ class PleosClient:
         self.session, self.brand = session, brand
         self.credentials = {"clientId": client_id, "clientSecret": client_secret}
         self.token: str | None = None
+        self._token_started: float | None = None
+        self.last_error: dict[str, str | int | None] | None = None
+        self.last_renewal: dict[str, str | int | None] | None = None
         self.retry_at: float = 0
         self.response_meta: dict[str, dict[str, Any]] = {}
         self.trip_max_days: int | None = None
@@ -70,7 +76,7 @@ class PleosClient:
     @property
     def vehicles_metadata(self) -> dict[str, Any]:
         """Metadata from the most recent successful vehicle-list request."""
-        return self.response_meta.get("/v1/vehicles/consent", {})
+        return self.response_meta.get(CONSENT_PATH, {})
 
     async def vehicle_data(
         self, vin: str, endpoint: str, date_range: Mapping[str, str] | None = None
@@ -189,47 +195,96 @@ class PleosClient:
             # Do not include request URLs (VINs), headers or bodies in exceptions.
             raise ApiError(0, "connection_failed") from None
 
+    def _record_error(self, operation: str, error: ApiError) -> dict[str, str | int | None]:
+        """Keep a bounded diagnostic without request paths, server text or identifiers."""
+        code = error.code
+        if not (code.isascii() and code.isdecimal() and len(code) <= 6) and code not in {
+            "rate_limited",
+            "invalid_response",
+            "oversized_response",
+            "connection_failed",
+            "missing_token",
+            "invalid_vehicle_list",
+        }:
+            code = "unknown"
+        self.last_error = {
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "operation": operation,
+            "status": error.status,
+            "code": code,
+            "token_age_s": (
+                int(time.monotonic() - self._token_started)
+                if self._token_started is not None
+                else None
+            ),
+        }
+        return self.last_error
+
+    async def _authenticate(self) -> None:
+        try:
+            data = await self._request("/v1/auth/personal-token", self.credentials)
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("accessToken"), str)
+                or not data["accessToken"]
+            ):
+                raise ApiError(200, "missing_token")
+        except ApiError as error:
+            if self.last_renewal and self.last_renewal["outcome"] == "pending":
+                self.last_renewal["outcome"] = "authentication_failed"
+            self._record_error("authentication", error)
+            if error.status in (401, 403) or error.code in TOKEN_ERRORS | {"40404", "40001"}:
+                raise AuthError("Personal API key expired, revoked or invalid") from None
+            raise
+        self.token = data["accessToken"]
+        self._token_started = time.monotonic()
+
     async def get(self, path: str) -> Any:
         """Fetch an API path, renewing an expired access token at most once."""
+        operation = "vehicles" if path == CONSENT_PATH else "data"
         for attempt in range(2):
             if not self.token:
-                try:
-                    data = await self._request("/v1/auth/personal-token", self.credentials)
-                except ApiError as error:
-                    if error.status in (401, 403) or error.code in TOKEN_ERRORS | {
-                        "40404",
-                        "40001",
-                    }:
-                        raise AuthError("Personal API key expired, revoked or invalid") from None
-                    raise
-                if (
-                    not isinstance(data, dict)
-                    or not isinstance(data.get("accessToken"), str)
-                    or not data["accessToken"]
-                ):
-                    raise ApiError(200, "missing_token")
-                self.token = data["accessToken"]
+                await self._authenticate()
             try:
-                return await self._request(path)
+                result = await self._request(path)
             except ApiError as error:
-                # The live API also returns 403 for expired bearer tokens.
-                if attempt == 0 and (error.status == 403 or error.code == "403"):
+                failure = self._record_error(operation, error)
+                forbidden = error.status == 403 or error.code == "403"
+                rejected = error.status == 401 or error.code in TOKEN_ERRORS
+                # A stale bearer can produce a plain 404 on the consent list.
+                # Do not interpret a persistent 404 as an invalid personal key.
+                stale_consent = (
+                    path == CONSENT_PATH
+                    and error.status == 404
+                    and error.code == "404"
+                    and self._token_started is not None
+                    and time.monotonic() - self._token_started >= CONSENT_RENEWAL_AGE
+                )
+                if attempt == 0 and (forbidden or rejected or stale_consent):
+                    self.last_renewal = {**failure, "outcome": "pending"}
                     self.token = None
+                    self._token_started = None
                     continue
-                if error.status == 401 or error.code in TOKEN_ERRORS:
+                if attempt and self.last_renewal:
+                    self.last_renewal["outcome"] = "retry_failed"
+                if rejected:
                     self.token = None
-                    if attempt == 0:
-                        continue
+                    self._token_started = None
                     raise AuthError("Personal API key is no longer accepted") from None
                 raise
+            if attempt and self.last_renewal:
+                self.last_renewal["outcome"] = "recovered"
+            return result
 
     async def vehicles(self) -> list[dict[str, Any]]:
         """Return the vehicles authorised for this personal key."""
-        data = await self.get("/v1/vehicles/consent")
+        data = await self.get(CONSENT_PATH)
         vehicles = data.get("vehicles") if isinstance(data, dict) else None
         if not isinstance(vehicles, list) or any(
             not isinstance(v, dict) or not isinstance(v.get("vin"), str) or not v["vin"]
             for v in vehicles
         ):
-            raise ApiError(200, "invalid_vehicle_list")
+            error = ApiError(200, "invalid_vehicle_list")
+            self._record_error("vehicles", error)
+            raise error
         return cast(list[dict[str, Any]], vehicles)

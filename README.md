@@ -51,11 +51,15 @@ The caller supplies and closes the `aiohttp.ClientSession`. Reuse one client per
 - `await client.get(path)` accepts a relative API path, including any encoded query parameters, and returns the response's `data` value. Use the documented common snapshot and trip endpoints; the client does not implement Fleet API or business-user authentication.
 - A trip date mapping can also include a nonempty `zoneId`, such as `"UTC"`. It is encoded unchanged and preserved if the range is shortened; the client does not interpret the zone or convert the supplied dates.
 - `client.response_meta` contains selected response metadata, keyed by path without query parameters. It can contain VINs in its keys and request identifiers; review it before sharing.
+- `client.last_error` records the latest failed request, even if recovered. It contains a UTC timestamp (`at`), operation (`authentication`, `vehicles` or `data`), HTTP status, filtered code and token age in seconds (`token_age_s`, or `None` when unknown).
+- `client.last_renewal` keeps the triggering failure and its `outcome` (`pending`, `recovered`, `authentication_failed` or `retry_failed`). Both records start as `None` and omit paths, request identifiers, server messages and credentials. Check the request result for current availability.
 - `client.retry_at` is a `time.monotonic()` deadline. Requests made before it raise `ApiError` without network traffic.
 
 ## Errors and limits
 
 Catch `AuthError` when the personal key has expired, been revoked or is rejected. Renew the personal key manually; only short-lived access tokens renew automatically. Catch `ApiError` for transport, permission, rate-limit and malformed-response failures. It exposes `status` and `code`; status `0` means a connection failure or timeout, not an HTTP response from Pleos. Persistent 403 responses remain permission errors after one token renewal.
+
+The vehicle consent list can return HTTP 404 with code 404 around the one-hour token boundary. For this exact response on that endpoint with a token at least 59 minutes old, the client renews once and repeats the request. The threshold allows one minute of timing variation. A second 404 remains an `ApiError`. Vehicle data 404s do not trigger this fallback.
 
 HTTP 429 honours `Retry-After` (seconds or an HTTP date), with a minimum backoff of five minutes. Each request has a 30-second timeout and rejects bodies above 16 MiB, redirects, malformed JSON and non-finite JSON numbers. Failed data requests are not repeatedly retried, except for one access-token renewal and the single refused-range retry described above. Invalid `vehicle_data` endpoint or date arguments raise `ValueError` before any request.
 

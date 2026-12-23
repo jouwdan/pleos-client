@@ -27,6 +27,94 @@ class ApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.client.session.request.return_value.__aenter__.return_value = response
         return response
 
+    async def test_expired_consent_404_renews_once(self):
+        self.client.token = "old"
+        self.client._token_started = time.monotonic() - 3606
+        responses = [
+            self.response(b'{"error":{"code":404}}', 404),
+            self.response(b'{"data":{"accessToken":"new"}}'),
+            self.response(b'{"data":{"vehicles":[{"vin":"fixture"}]}}'),
+        ]
+        request = self.client.session.request
+        request.return_value.__aenter__.side_effect = responses
+        self.assertEqual(await self.client.vehicles(), [{"vin": "fixture"}])
+        self.assertEqual([c.args[0] for c in request.call_args_list], ["GET", "POST", "GET"])
+        self.assertEqual(request.call_args.kwargs["headers"]["Authorization"], "Bearer new")
+        self.assertEqual(self.client.last_renewal["outcome"], "recovered")
+        self.assertGreaterEqual(self.client.last_renewal["token_age_s"], 3606)
+        self.assertEqual(self.client.last_renewal["code"], "404")
+
+    async def test_persistent_consent_404_is_api_error(self):
+        self.client.token = "old"
+        self.client._token_started = time.monotonic() - 3606
+        self.client._request = AsyncMock(
+            side_effect=[ApiError(404, "404"), {"accessToken": "new"}, ApiError(404, "404")]
+        )
+        with self.assertRaises(ApiError) as caught:
+            await self.client.vehicles()
+        self.assertEqual(caught.exception.status, 404)
+        self.assertEqual(self.client._request.await_count, 3)
+        self.assertEqual(self.client.last_renewal["outcome"], "retry_failed")
+
+    async def test_ordinary_errors_do_not_trigger_consent_renewal(self):
+        consent = "/v1/vehicles/consent"
+        for path, age, status, code in (
+            (consent, 0, 404, "404"),
+            (consent, None, 404, "404"),
+            (consent, 3606, 404, "4045"),
+            (consent, 3606, 429, "404"),
+            (consent, 3606, 503, "404"),
+            ("/v1/vehicles/fixture/batteries", 3606, 404, "404"),
+        ):
+            with self.subTest(path=path, age=age, status=status, code=code):
+                self.client.token = "old"
+                self.client._token_started = time.monotonic() - age if age is not None else None
+                self.client._request = AsyncMock(side_effect=ApiError(status, code))
+                with self.assertRaises(ApiError):
+                    await self.client.get(path)
+                self.client._request.assert_awaited_once()
+                self.assertIsNone(self.client.last_renewal)
+
+    async def test_safe_renewal_diagnostics(self):
+        self.client._request = AsyncMock(
+            side_effect=[
+                {"accessToken": "fixture-token"},
+                ApiError(400, "40003"),
+                {"accessToken": "fixture-new"},
+                {"ok": True},
+            ]
+        )
+        self.assertEqual(await self.client.get("/fixture-vin"), {"ok": True})
+        event = self.client.last_renewal
+        self.assertEqual(event["operation"], "data")
+        self.assertEqual(event["status"], 400)
+        self.assertEqual(event["code"], "40003")
+        self.assertEqual(event["outcome"], "recovered")
+        self.assertGreaterEqual(event["token_age_s"], 0)
+        self.assertNotIn("fixture", repr(event))
+        self.assertNotIn("outcome", self.client.last_error)
+
+    async def test_renewal_auth_failure_preserves_trigger(self):
+        self.client.token = "fixture-token"
+        self.client._request = AsyncMock(side_effect=[ApiError(401, "401"), ApiError(503, "503")])
+        with self.assertRaises(ApiError):
+            await self.client.vehicles()
+        self.assertEqual(self.client.last_renewal["outcome"], "authentication_failed")
+        self.assertEqual(self.client.last_renewal["operation"], "vehicles")
+        self.assertEqual(self.client.last_error["operation"], "authentication")
+        self.assertEqual(self.client.last_error["status"], 503)
+        self.assertIsNone(self.client.token)
+
+    async def test_redact_unexpected_codes(self):
+        for code in ("fixture-secret", "12345678901234567"):
+            self.client.token = "fixture-token"
+            self.client._request = AsyncMock(side_effect=ApiError(400, code))
+            with self.assertRaises(ApiError):
+                await self.client.get("/fixture-vin")
+            self.assertEqual(self.client.last_error["code"], "unknown")
+            self.assertNotIn("fixture", repr(self.client.last_error))
+            self.assertIsNone(self.client.last_renewal)
+
     async def test_invalid_response_shapes_and_private_error_text(self):
         for body in (
             b"not-json",
