@@ -51,6 +51,8 @@ The caller supplies and closes the `aiohttp.ClientSession`. Reuse one client per
 - `await client.get(path)` accepts a relative API path, including any encoded query parameters, and returns the response's `data` value. Use the documented common snapshot and trip endpoints; the client does not implement Fleet API or business-user authentication.
 - A trip date mapping can also include a nonempty `zoneId`, such as `"UTC"`. It is encoded unchanged and preserved if the range is shortened; the client does not interpret the zone or convert the supplied dates.
 - `client.response_meta` contains selected response metadata, keyed by path without query parameters. It can contain VINs in its keys and request identifiers; review it before sharing.
+- `client.last_error` records the latest failed request, even if recovered. It contains a UTC timestamp (`at`), operation (`authentication`, `vehicles` or `data`), HTTP status, filtered code and token age in seconds (`token_age_s`, or `None` when unknown).
+- `client.last_renewal` keeps the trigger and its `outcome` (`pending`, `renewed`, `recovered`, `authentication_failed` or `retry_failed`). Scheduled renewals use code `scheduled`, no HTTP status and outcome `renewed` on token issuance. Reactive renewals report `recovered` after a successful retry. Both records start as `None` and omit paths, request identifiers, server messages and credentials. Check the request result for current availability.
 - `client.retry_at` is a `time.monotonic()` deadline. Requests made before it raise `ApiError` without network traffic.
 
 ## Errors and limits

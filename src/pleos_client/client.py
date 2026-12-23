@@ -66,6 +66,8 @@ class PleosClient:
         self.credentials = {"clientId": client_id, "clientSecret": client_secret}
         self.token: str | None = None
         self._refresh_at: float | None = None
+        self.last_error: dict[str, str | int | None] | None = None
+        self.last_renewal: dict[str, str | int | None] | None = None
         self.retry_at: float = 0
         self.response_meta: dict[str, dict[str, Any]] = {}
         self.trip_max_days: int | None = None
@@ -192,34 +194,78 @@ class PleosClient:
             # Do not include request URLs (VINs), headers or bodies in exceptions.
             raise ApiError(0, "connection_failed") from None
 
+    def _record_error(self, operation: str, error: ApiError) -> dict[str, str | int | None]:
+        """Keep a bounded diagnostic without request paths, server text or identifiers."""
+        code = error.code
+        if not (code.isascii() and code.isdecimal() and len(code) <= 6) and code not in {
+            "rate_limited",
+            "invalid_response",
+            "oversized_response",
+            "connection_failed",
+            "missing_token",
+            "invalid_vehicle_list",
+        }:
+            code = "unknown"
+        self.last_error = {
+            "at": datetime.now(UTC).isoformat(timespec="seconds"),
+            "operation": operation,
+            "status": error.status,
+            "code": code,
+            "token_age_s": (
+                int(time.monotonic() - self._refresh_at + TOKEN_CACHE_SECONDS)
+                if self._refresh_at is not None
+                else None
+            ),
+        }
+        return self.last_error
+
+    async def _authenticate(self) -> None:
+        requested_at = time.monotonic()
+        try:
+            data = await self._request("/v1/auth/personal-token", self.credentials)
+            if (
+                not isinstance(data, dict)
+                or not isinstance(data.get("accessToken"), str)
+                or not data["accessToken"]
+            ):
+                raise ApiError(200, "missing_token")
+        except ApiError as error:
+            if self.last_renewal and self.last_renewal["outcome"] == "pending":
+                self.last_renewal["outcome"] = "authentication_failed"
+            self._record_error("authentication", error)
+            if error.status in (401, 403) or error.code in TOKEN_ERRORS | {"40404", "40001"}:
+                raise AuthError("Personal API key expired, revoked or invalid") from None
+            raise
+        self.token = data["accessToken"]
+        self._refresh_at = requested_at + TOKEN_CACHE_SECONDS
+
     async def get(self, path: str) -> Any:
         """Fetch an API path, renewing an expired access token at most once."""
+        operation = "vehicles" if path == "/v1/vehicles/consent" else "data"
         if self._refresh_at is not None and time.monotonic() >= self._refresh_at:
+            if self.token:
+                self.last_renewal = {
+                    "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    "operation": operation,
+                    "status": None,
+                    "code": "scheduled",
+                    "token_age_s": int(time.monotonic() - self._refresh_at + TOKEN_CACHE_SECONDS),
+                    "outcome": "pending",
+                }
             self.token = None
+            self._refresh_at = None
         had_token = bool(self.token)
         for attempt in range(2):
             if not self.token:
-                requested_at = time.monotonic()
-                try:
-                    data = await self._request("/v1/auth/personal-token", self.credentials)
-                except ApiError as error:
-                    if error.status in (401, 403) or error.code in TOKEN_ERRORS | {
-                        "40404",
-                        "40001",
-                    }:
-                        raise AuthError("Personal API key expired, revoked or invalid") from None
-                    raise
-                if (
-                    not isinstance(data, dict)
-                    or not isinstance(data.get("accessToken"), str)
-                    or not data["accessToken"]
-                ):
-                    raise ApiError(200, "missing_token")
-                self.token = data["accessToken"]
-                self._refresh_at = requested_at + TOKEN_CACHE_SECONDS
+                await self._authenticate()
+                if not attempt and self.last_renewal and self.last_renewal["outcome"] == "pending":
+                    self.last_renewal["outcome"] = "renewed"
             try:
-                return await self._request(path)
+                result = await self._request(path)
             except ApiError as error:
+                failure = self._record_error(operation, error)
+                forbidden = error.status == 403 or error.code == "403"
+                rejected = error.status == 401 or error.code in TOKEN_ERRORS
                 # A second sign-in can displace a cached token. The vehicle list
                 # then returns HTTP 404 with code 404. Code 4045 means no data.
                 displaced = (
@@ -228,15 +274,21 @@ class PleosClient:
                     and error.status == 404
                     and error.code == "404"
                 )
-                if attempt == 0 and (error.status == 403 or error.code == "403" or displaced):
+                if attempt == 0 and (forbidden or rejected or displaced):
+                    self.last_renewal = {**failure, "outcome": "pending"}
                     self.token = None
+                    self._refresh_at = None
                     continue
-                if error.status == 401 or error.code in TOKEN_ERRORS:
+                if attempt and self.last_renewal:
+                    self.last_renewal["outcome"] = "retry_failed"
+                if rejected:
                     self.token = None
-                    if attempt == 0:
-                        continue
+                    self._refresh_at = None
                     raise AuthError("Personal API key is no longer accepted") from None
                 raise
+            if attempt and self.last_renewal:
+                self.last_renewal["outcome"] = "recovered"
+            return result
 
     async def vehicles(self) -> list[dict[str, Any]]:
         """Return the vehicles authorised for this personal key."""
@@ -246,5 +298,7 @@ class PleosClient:
             not isinstance(v, dict) or not isinstance(v.get("vin"), str) or not v["vin"]
             for v in vehicles
         ):
-            raise ApiError(200, "invalid_vehicle_list")
+            error = ApiError(200, "invalid_vehicle_list")
+            self._record_error("vehicles", error)
+            raise error
         return cast(list[dict[str, Any]], vehicles)

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Expose filtered diagnostics for the latest request failure and automatic token renewal.
+
 ## 0.2.1
 
 - Request a fresh personal access token on the next API call after 59 minutes, before using an hour-old token.
