@@ -57,6 +57,8 @@ The caller supplies and closes the `aiohttp.ClientSession`. Reuse one client per
 
 Catch `AuthError` when the personal key has expired, been revoked or is rejected. Renew the personal key manually; only short-lived access tokens renew automatically. Catch `ApiError` for transport, permission, rate-limit and malformed-response failures. It exposes `status` and `code`; status `0` means a connection failure or timeout, not an HTTP response from Pleos. Persistent 403 responses remain permission errors after one token renewal.
 
+The client renews a cached access token on the next request after 59 minutes. Issuing another token with the same credentials can invalidate the first one earlier. When the vehicle list returns HTTP 404 with Pleos code `404` for a cached token, the client requests a new token and retries once. This leaves no-data code `4045` unchanged. Reuse one client per account to avoid displacing tokens.
+
 HTTP 429 honours `Retry-After` (seconds or an HTTP date), with a minimum backoff of five minutes. Each request has a 30-second timeout and rejects bodies above 16 MiB, redirects, malformed JSON and non-finite JSON numbers. Failed data requests are not repeatedly retried, except for one access-token renewal and the single refused-range retry described above. Invalid `vehicle_data` endpoint or date arguments raise `ValueError` before any request.
 
 This API is read-only. Polling cannot wake the car or force an upload. Returned values may be old or absent, and trip data can arrive later. Availability depends on the account, region, vehicle and consent settings. See the [Pleos API documentation](https://document.pleos.ai/en/api-reference/vehicle-data-api).

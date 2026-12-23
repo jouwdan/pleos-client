@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Request a fresh personal access token on the next API call after 59 minutes, before using an hour-old token.
+- Retry the vehicle list once with a fresh token when a cached token returns HTTP 404 with Pleos code `404`. Other endpoints, no-data code `4045` and rate-limit backoff keep their existing behavior.
+
 ## 0.2.0
 
 - Add `vehicle_data(vin, endpoint, date_range=None)` for all ten common vehicle endpoints. The client now owns VIN encoding, query construction and the single two-day fallback for refused longer trip queries.

@@ -12,6 +12,8 @@ from urllib.parse import quote, urlencode
 import aiohttp
 
 API = "https://api.pleos.ai"
+# Observed personal tokens last an hour. Allow a minute for requests in flight.
+TOKEN_CACHE_SECONDS = 59 * 60
 TOKEN_ERRORS = {"401", "4011", "40003", "40004"}
 TRIP_ENDPOINTS = frozenset({"powertrains/data", "speed", "driving/data", "status/data"})
 VEHICLE_ENDPOINTS = TRIP_ENDPOINTS | {
@@ -63,6 +65,7 @@ class PleosClient:
         self.session, self.brand = session, brand
         self.credentials = {"clientId": client_id, "clientSecret": client_secret}
         self.token: str | None = None
+        self._refresh_at: float | None = None
         self.retry_at: float = 0
         self.response_meta: dict[str, dict[str, Any]] = {}
         self.trip_max_days: int | None = None
@@ -191,8 +194,12 @@ class PleosClient:
 
     async def get(self, path: str) -> Any:
         """Fetch an API path, renewing an expired access token at most once."""
+        if self._refresh_at is not None and time.monotonic() >= self._refresh_at:
+            self.token = None
+        had_token = bool(self.token)
         for attempt in range(2):
             if not self.token:
+                requested_at = time.monotonic()
                 try:
                     data = await self._request("/v1/auth/personal-token", self.credentials)
                 except ApiError as error:
@@ -209,11 +216,19 @@ class PleosClient:
                 ):
                     raise ApiError(200, "missing_token")
                 self.token = data["accessToken"]
+                self._refresh_at = requested_at + TOKEN_CACHE_SECONDS
             try:
                 return await self._request(path)
             except ApiError as error:
-                # The live API also returns 403 for expired bearer tokens.
-                if attempt == 0 and (error.status == 403 or error.code == "403"):
+                # A second sign-in can displace a cached token. The vehicle list
+                # then returns HTTP 404 with code 404. Code 4045 means no data.
+                displaced = (
+                    had_token
+                    and path == "/v1/vehicles/consent"
+                    and error.status == 404
+                    and error.code == "404"
+                )
+                if attempt == 0 and (error.status == 403 or error.code == "403" or displaced):
                     self.token = None
                     continue
                 if error.status == 401 or error.code in TOKEN_ERRORS:
