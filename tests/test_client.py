@@ -6,7 +6,7 @@ import time
 import unittest
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 
@@ -27,53 +27,34 @@ class ApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.client.session.request.return_value.__aenter__.return_value = response
         return response
 
-    async def test_expired_consent_404_renews_once(self):
-        self.client.token = "old"
-        self.client._token_started = time.monotonic() - 3606
-        responses = [
-            self.response(b'{"error":{"code":404}}', 404),
-            self.response(b'{"data":{"accessToken":"new"}}'),
-            self.response(b'{"data":{"vehicles":[{"vin":"fixture"}]}}'),
-        ]
-        request = self.client.session.request
-        request.return_value.__aenter__.side_effect = responses
-        self.assertEqual(await self.client.vehicles(), [{"vin": "fixture"}])
-        self.assertEqual([c.args[0] for c in request.call_args_list], ["GET", "POST", "GET"])
-        self.assertEqual(request.call_args.kwargs["headers"]["Authorization"], "Bearer new")
-        self.assertEqual(self.client.last_renewal["outcome"], "recovered")
-        self.assertGreaterEqual(self.client.last_renewal["token_age_s"], 3606)
-        self.assertEqual(self.client.last_renewal["code"], "404")
-
-    async def test_persistent_consent_404_is_api_error(self):
-        self.client.token = "old"
-        self.client._token_started = time.monotonic() - 3606
+    async def test_scheduled_renewal_diagnostics(self):
         self.client._request = AsyncMock(
-            side_effect=[ApiError(404, "404"), {"accessToken": "new"}, ApiError(404, "404")]
+            side_effect=[
+                {"accessToken": "first"},
+                {"vehicles": []},
+                {"accessToken": "second"},
+                {"vehicles": []},
+            ]
         )
-        with self.assertRaises(ApiError) as caught:
+        with patch("pleos_client.client.time") as clock:
+            clock.monotonic.return_value = 100
             await self.client.vehicles()
-        self.assertEqual(caught.exception.status, 404)
-        self.assertEqual(self.client._request.await_count, 3)
-        self.assertEqual(self.client.last_renewal["outcome"], "retry_failed")
+            self.assertIsNone(self.client.last_renewal)
+            clock.monotonic.return_value = 3707
+            await self.client.vehicles()
+        self.assertIsNone(self.client.last_error)
+        self.assertEqual(self.client.last_renewal["code"], "scheduled")
+        self.assertEqual(self.client.last_renewal["token_age_s"], 3607)
+        self.assertEqual(self.client.last_renewal["outcome"], "renewed")
 
-    async def test_ordinary_errors_do_not_trigger_consent_renewal(self):
-        consent = "/v1/vehicles/consent"
-        for path, age, status, code in (
-            (consent, 0, 404, "404"),
-            (consent, None, 404, "404"),
-            (consent, 3606, 404, "4045"),
-            (consent, 3606, 429, "404"),
-            (consent, 3606, 503, "404"),
-            ("/v1/vehicles/fixture/batteries", 3606, 404, "404"),
-        ):
-            with self.subTest(path=path, age=age, status=status, code=code):
-                self.client.token = "old"
-                self.client._token_started = time.monotonic() - age if age is not None else None
-                self.client._request = AsyncMock(side_effect=ApiError(status, code))
-                with self.assertRaises(ApiError):
-                    await self.client.get(path)
-                self.client._request.assert_awaited_once()
-                self.assertIsNone(self.client.last_renewal)
+    async def test_displaced_diagnostics(self):
+        self.client.token = "old"
+        self.client._request = AsyncMock(
+            side_effect=[ApiError(404, "404"), {"accessToken": "new"}, {"vehicles": []}]
+        )
+        await self.client.vehicles()
+        self.assertEqual(self.client.last_renewal["code"], "404")
+        self.assertEqual(self.client.last_renewal["outcome"], "recovered")
 
     async def test_safe_renewal_diagnostics(self):
         self.client._request = AsyncMock(
@@ -297,6 +278,90 @@ class ApiClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             requests[2].kwargs["headers"]["Authorization"], "Bearer renewed-fixture-token"
         )
+
+    async def test_token_is_renewed_before_the_first_request_at_59_minutes(self):
+        vehicles = {"vehicles": []}
+        self.client._request = AsyncMock(
+            side_effect=[
+                {"accessToken": "first"},
+                vehicles,
+                vehicles,
+                {"accessToken": "replacement"},
+                vehicles,
+                vehicles,
+            ]
+        )
+        with patch("pleos_client.client.time") as clock:
+            for age in (0, 59 * 60 - 1, 59 * 60, 60 * 60):
+                clock.monotonic.return_value = 100 + age
+                self.assertEqual(await self.client.vehicles(), [])
+                self.assertEqual(self.client.token, "first" if age < 59 * 60 else "replacement")
+        auth = "/v1/auth/personal-token"
+        consent = "/v1/vehicles/consent"
+        self.assertEqual(
+            [request.args[0] for request in self.client._request.await_args_list],
+            [auth, consent, consent, auth, consent, consent],
+        )
+
+    async def test_scheduled_renewal_follows_rate_limit_backoff(self):
+        with patch("pleos_client.client.time") as clock:
+            clock.monotonic.return_value = 100
+            replies = [{"accessToken": "first"}, {"vehicles": []}]
+            with patch.object(self.client, "_request", side_effect=replies):
+                await self.client.vehicles()
+            clock.monotonic.return_value = 3700
+            self.client.retry_at = 4000
+            with self.assertRaises(ApiError) as caught:
+                await self.client.vehicles()
+            self.assertEqual(caught.exception.status, 429)
+            self.client.session.request.assert_not_called()
+
+    async def test_displaced_token_renews_on_vehicle_list_404(self):
+        self.client.token = "old"
+        self.client._request = AsyncMock(
+            side_effect=[
+                ApiError(404, "404"),
+                {"accessToken": "new"},
+                {"vehicles": [{"vin": "fixture"}]},
+                {"vehicles": [{"vin": "fixture"}]},
+            ]
+        )
+        for _ in range(2):
+            self.assertEqual(await self.client.vehicles(), [{"vin": "fixture"}])
+        self.assertEqual(self.client.token, "new")
+        self.assertEqual(
+            [request.args[0] for request in self.client._request.await_args_list],
+            ["/v1/vehicles/consent", "/v1/auth/personal-token"] + ["/v1/vehicles/consent"] * 2,
+        )
+
+    async def test_vehicle_list_404_does_not_loop_or_reject_key(self):
+        for initial in (None, "old"):
+            with self.subTest(initial=initial):
+                self.client.token = initial
+                failure = ApiError(404, "404")
+                replies = [failure] if initial else []
+                replies.extend([{"accessToken": "new"}, failure])
+                self.client._request = AsyncMock(side_effect=replies)
+                with self.assertRaises(ApiError) as caught:
+                    await self.client.vehicles()
+                self.assertEqual(caught.exception.code, "404")
+                self.assertEqual(self.client.token, "new")
+                self.assertEqual(self.client._request.await_count, len(replies))
+
+    async def test_other_missing_data_does_not_renew_a_token(self):
+        for path, status, code in (
+            ("/v1/vehicles/fixture/batteries", 404, "404"),
+            ("/v1/vehicles/consent", 404, "4045"),
+            ("/v1/vehicles/consent", 404, "unknown"),
+            ("/v1/vehicles/consent", 400, "404"),
+        ):
+            with self.subTest(path=path, status=status, code=code):
+                self.client.token = "old"
+                self.client._request = AsyncMock(side_effect=ApiError(status, code))
+                with self.assertRaises(ApiError):
+                    await self.client.get(path)
+                self.client._request.assert_awaited_once_with(path)
+                self.assertEqual(self.client.token, "old")
 
     async def test_persistent_403_is_permission_error_and_keeps_fresh_token(self):
         self.client.token = "old"

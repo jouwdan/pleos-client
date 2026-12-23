@@ -2,8 +2,12 @@
 
 ## Unreleased
 
-- Renew once when an ageing token causes the vehicle consent list to return HTTP 404 with code 404.
-- Expose filtered diagnostics for the latest request failure and token renewal.
+- Expose filtered diagnostics for the latest request failure and automatic token renewal.
+
+## 0.2.1
+
+- Request a fresh personal access token on the next API call after 59 minutes, before using an hour-old token.
+- Retry the vehicle list once with a fresh token when a cached token returns HTTP 404 with Pleos code `404`. Other endpoints, no-data code `4045` and rate-limit backoff keep their existing behavior.
 
 ## 0.2.0
 

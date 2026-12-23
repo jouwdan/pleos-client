@@ -12,10 +12,9 @@ from urllib.parse import quote, urlencode
 import aiohttp
 
 API = "https://api.pleos.ai"
+# Observed personal tokens last an hour. Allow a minute for requests in flight.
+TOKEN_CACHE_SECONDS = 59 * 60
 TOKEN_ERRORS = {"401", "4011", "40003", "40004"}
-CONSENT_PATH = "/v1/vehicles/consent"
-# Allow a minute of clock skew around the observed one-hour expiry.
-CONSENT_RENEWAL_AGE = 59 * 60
 TRIP_ENDPOINTS = frozenset({"powertrains/data", "speed", "driving/data", "status/data"})
 VEHICLE_ENDPOINTS = TRIP_ENDPOINTS | {
     "batteries",
@@ -66,7 +65,7 @@ class PleosClient:
         self.session, self.brand = session, brand
         self.credentials = {"clientId": client_id, "clientSecret": client_secret}
         self.token: str | None = None
-        self._token_started: float | None = None
+        self._refresh_at: float | None = None
         self.last_error: dict[str, str | int | None] | None = None
         self.last_renewal: dict[str, str | int | None] | None = None
         self.retry_at: float = 0
@@ -76,7 +75,7 @@ class PleosClient:
     @property
     def vehicles_metadata(self) -> dict[str, Any]:
         """Metadata from the most recent successful vehicle-list request."""
-        return self.response_meta.get(CONSENT_PATH, {})
+        return self.response_meta.get("/v1/vehicles/consent", {})
 
     async def vehicle_data(
         self, vin: str, endpoint: str, date_range: Mapping[str, str] | None = None
@@ -213,14 +212,15 @@ class PleosClient:
             "status": error.status,
             "code": code,
             "token_age_s": (
-                int(time.monotonic() - self._token_started)
-                if self._token_started is not None
+                int(time.monotonic() - self._refresh_at + TOKEN_CACHE_SECONDS)
+                if self._refresh_at is not None
                 else None
             ),
         }
         return self.last_error
 
     async def _authenticate(self) -> None:
+        requested_at = time.monotonic()
         try:
             data = await self._request("/v1/auth/personal-token", self.credentials)
             if (
@@ -237,39 +237,53 @@ class PleosClient:
                 raise AuthError("Personal API key expired, revoked or invalid") from None
             raise
         self.token = data["accessToken"]
-        self._token_started = time.monotonic()
+        self._refresh_at = requested_at + TOKEN_CACHE_SECONDS
 
     async def get(self, path: str) -> Any:
         """Fetch an API path, renewing an expired access token at most once."""
-        operation = "vehicles" if path == CONSENT_PATH else "data"
+        operation = "vehicles" if path == "/v1/vehicles/consent" else "data"
+        if self._refresh_at is not None and time.monotonic() >= self._refresh_at:
+            if self.token:
+                self.last_renewal = {
+                    "at": datetime.now(UTC).isoformat(timespec="seconds"),
+                    "operation": operation,
+                    "status": None,
+                    "code": "scheduled",
+                    "token_age_s": int(time.monotonic() - self._refresh_at + TOKEN_CACHE_SECONDS),
+                    "outcome": "pending",
+                }
+            self.token = None
+            self._refresh_at = None
+        had_token = bool(self.token)
         for attempt in range(2):
             if not self.token:
                 await self._authenticate()
+                if not attempt and self.last_renewal and self.last_renewal["outcome"] == "pending":
+                    self.last_renewal["outcome"] = "renewed"
             try:
                 result = await self._request(path)
             except ApiError as error:
                 failure = self._record_error(operation, error)
                 forbidden = error.status == 403 or error.code == "403"
                 rejected = error.status == 401 or error.code in TOKEN_ERRORS
-                # A stale bearer can produce a plain 404 on the consent list.
-                # Do not interpret a persistent 404 as an invalid personal key.
-                stale_consent = (
-                    path == CONSENT_PATH
+                # A second sign-in can displace a cached token. The vehicle list
+                # then returns HTTP 404 with code 404. Code 4045 means no data.
+                displaced = (
+                    had_token
+                    and path == "/v1/vehicles/consent"
                     and error.status == 404
                     and error.code == "404"
-                    and self._token_started is not None
-                    and time.monotonic() - self._token_started >= CONSENT_RENEWAL_AGE
                 )
-                if attempt == 0 and (forbidden or rejected or stale_consent):
+                if attempt == 0 and (forbidden or rejected or displaced):
                     self.last_renewal = {**failure, "outcome": "pending"}
                     self.token = None
-                    self._token_started = None
+                    self._refresh_at = None
                     continue
                 if attempt and self.last_renewal:
                     self.last_renewal["outcome"] = "retry_failed"
                 if rejected:
                     self.token = None
-                    self._token_started = None
+                    self._refresh_at = None
                     raise AuthError("Personal API key is no longer accepted") from None
                 raise
             if attempt and self.last_renewal:
@@ -278,7 +292,7 @@ class PleosClient:
 
     async def vehicles(self) -> list[dict[str, Any]]:
         """Return the vehicles authorised for this personal key."""
-        data = await self.get(CONSENT_PATH)
+        data = await self.get("/v1/vehicles/consent")
         vehicles = data.get("vehicles") if isinstance(data, dict) else None
         if not isinstance(vehicles, list) or any(
             not isinstance(v, dict) or not isinstance(v.get("vin"), str) or not v["vin"]
